@@ -6,72 +6,57 @@ Graph memory for coding agents. Turns your Markdown vault into a persistent, rel
 
 Normal RAG finds similar text. Graph-RAG finds relationships: which note links to which project, decision, or person — and why. For large vaults, that's what makes an agent answer from your knowledge instead of guessing.
 
-## Features
+## What it does today
 
-- Scan a vault of Markdown notes and build a graph of notes + entities
-- Follow links (edges) to find related notes, not just nearest chunks
-- Use the vault as persistent memory for coding agents
-- Runs locally, Rust — fast, low RAM, no server needed
+- Scans only six vault folders: `00_System`, `01_Projects`, `02_Knowledge`, `03_AI`, `05_Decisions`, `06_Research`. Nothing else is read (no `04_People`, no `.obsidian`, no hidden folders).
+- Reads note text and ranks notes with BM25 full-text search, so "what did I decide about X" returns the matching passage and the note path.
+- Resolves `[[links]]` (alias, `#heading`, `^block`, folder paths) to real notes, so each result also shows linked and backlinked notes.
+- Keeps its index outside the vault (`~/.graphrag`, or `GRAPHRAG_CACHE`). Only changed notes are re-read.
+- Runs as an MCP server over stdio with tools: `ask`, `query`, `rebuild`, `stale`, `gaps`, `sources`.
+
+Not built yet: entity extraction, communities, LLM-written reports, vector search.
 
 ## Requirements
 
 - Windows, macOS, or Linux
 - Rust stable + Cargo
-- Visual Studio Build Tools (Windows, for MSVC linker) or Xcode Command Line Tools (macOS)
+- Visual Studio Build Tools (Windows) or Xcode Command Line Tools (macOS)
 
 ## Install
 
 ```bash
-cargo install --path .
+cargo build --release
 ```
 
-This builds `graph-rag` and puts it in your Cargo bin directory.
-
-## Quick start
+Set the vault path (required, there is no default):
 
 ```bash
-graph-rag --help
+export GRAPHRAG_VAULT=/path/to/your/vault      # PowerShell: $env:GRAPHRAG_VAULT = 'D:\vault'
+./target/release/mcp_server                    # MCP server on stdio
+./target/release/graph-rag /path/to/vault --query "rust decision"   # CLI
 ```
 
-> Full commands coming soon — currently in early development.
+Windows + Codex: `.\install.ps1 -Vault 'D:\path\to\vault'` builds, installs and writes the Codex MCP config (with `GRAPHRAG_VAULT` set).
 
-## Use as a plugin
-
-Graph-RAG is designed to plug into coding agents:
+## Tests
 
 ```bash
-codex -plugin GraphRAG
+cargo test
 ```
 
-Compatible targets:
+## Privacy
 
-- Claude Code
-- Codex
-- Antigravity
-
-Plugin wiring is planned; the core binary is being built first.
-
-## How it works
-
-1. Indexer scans allowed folders and reads `.md` files
-2. Each note becomes a node; entities (projects, decisions, people, topics) become nodes too
-3. Links between them become edges
-4. On a question, we traverse the graph to collect related notes
-5. The agent answers from those cited notes
-
-State is kept outside the vault, so your notes stay untouched.
-
-## Status
-
-Early development. Toolchain and project setup are done; indexer and MCP layers are next.
+Only the six folders above are read. The index is a copy of those notes' text, stored under `~/.graphrag`; keep that folder private. The server is read-only and never writes into the vault.
 
 ## Roadmap
 
-- [ ] Vault indexer (Markdown scan + link map)
-- [ ] Graph store + related-notes traversal
-- [ ] MCP server for Claude Code / Codex / Antigravity
-- [ ] Plugin install + example vault
+- [x] Vault indexer with folder allowlist and link resolution
+- [x] Full-text search over note text
+- [x] MCP server
+- [ ] SQLite FTS5 index with heading-level passages
+- [ ] Entities and communities
+- [ ] Plugin install for Claude Code / Antigravity
 
 ## License
 
-MIT — see LICENSE.
+MIT, see LICENSE.txt.

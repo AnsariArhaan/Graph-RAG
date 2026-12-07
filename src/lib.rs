@@ -1,11 +1,11 @@
 //! Graph-RAG core: vault scan (allowlisted folders only), link resolution,
-//! full-text (BM25) search over note text, and an on-disk index cache that
+//! heading-level passages in a SQLite FTS5 index (see `store`), and an on-disk index that
 //! lives OUTSIDE the vault.
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+pub mod store;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
@@ -21,40 +21,6 @@ pub const ALLOWED_FOLDERS: [&str; 6] = [
 ];
 
 const MAX_NOTE_BYTES: u64 = 2 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Note {
-    /// Vault-relative path with forward slashes, e.g. `01_Projects/GraphRAG.md`.
-    pub id: String,
-    pub mtime_ms: u128,
-    pub size: u64,
-    pub text: String,
-    /// Raw link targets as written, already cleaned of alias, #heading, ^block.
-    pub links: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Edge {
-    pub from: String,
-    /// Resolved note id when the link target exists, else the raw link name.
-    pub to: String,
-    pub resolved: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct Index {
-    pub notes: Vec<Note>,
-    pub edges: Vec<Edge>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Hit {
-    pub id: String,
-    pub score: f64,
-    pub snippet: String,
-    pub links_to: Vec<String>,
-    pub linked_from: Vec<String>,
-}
 
 pub fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
@@ -109,7 +75,7 @@ pub fn cache_file_for(vault: &Path) -> PathBuf {
         .to_string_lossy()
         .bytes()
         .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    cache_dir().join(format!("index-{:016x}.json", key))
+    cache_dir().join(format!("index-{:016x}.sqlite", key))
 }
 
 /// Refuse a cache path inside the vault (keeps notes untouched).
@@ -168,21 +134,29 @@ pub fn scan_files(vault: &Path) -> Vec<(String, PathBuf, u128, u64)> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edge {
+    pub from: String,
+    /// Resolved note id when the link target exists, else the raw link name.
+    pub to: String,
+    pub resolved: bool,
+}
+
 /// Resolve raw link names to note ids. Matches full path (with or without .md)
-/// first, then unique-or-first note stem, case-insensitive.
-pub fn build_edges(notes: &[Note]) -> Vec<Edge> {
+/// first, then note stem, case-insensitive. `notes` is (id, raw links), sorted by id.
+pub fn build_edges(notes: &[(String, Vec<String>)]) -> Vec<Edge> {
     let mut by_path: HashMap<String, String> = HashMap::new();
     let mut by_stem: HashMap<String, String> = HashMap::new();
-    for n in notes {
-        let lower = n.id.to_lowercase();
-        by_path.insert(lower.trim_end_matches(".md").to_string(), n.id.clone());
+    for (id, _) in notes {
+        let lower = id.to_lowercase();
+        by_path.insert(lower.trim_end_matches(".md").to_string(), id.clone());
         let stem = lower.rsplit('/').next().unwrap_or(&lower).trim_end_matches(".md").to_string();
-        by_stem.entry(stem).or_insert_with(|| n.id.clone()); // notes sorted, so stable
+        by_stem.entry(stem).or_insert_with(|| id.clone());
     }
     let mut edges = Vec::new();
-    for n in notes {
+    for (id, links) in notes {
         let mut seen = HashSet::new();
-        for l in &n.links {
+        for l in links {
             let key = l.to_lowercase();
             let key = key.trim_end_matches(".md");
             let target = by_path
@@ -193,67 +167,11 @@ pub fn build_edges(notes: &[Note]) -> Vec<Edge> {
                 None => (l.clone(), false),
             };
             if seen.insert(to.clone()) {
-                edges.push(Edge { from: n.id.clone(), to, resolved });
+                edges.push(Edge { from: id.clone(), to, resolved });
             }
         }
     }
     edges
-}
-
-pub fn load_cache(path: &Path) -> Option<Index> {
-    let s = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&s).ok()
-}
-
-pub fn save_cache(path: &Path, idx: &Index) -> std::io::Result<()> {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string(idx).expect("json"))?;
-    std::fs::rename(&tmp, path)
-}
-
-/// Build (or incrementally refresh) the index. Unchanged files (same mtime and
-/// size) reuse cached text; deleted files drop out. Returns (index, changed?).
-pub fn refresh(vault: &Path, cache: &Path) -> Result<(Index, bool), String> {
-    refresh_from(vault, cache, load_cache(cache))
-}
-
-/// Same as `refresh` but starts from an index already in memory.
-pub fn refresh_from(vault: &Path, cache: &Path, old: Option<Index>) -> Result<(Index, bool), String> {
-    check_cache_outside_vault(vault, cache)?;
-    if !vault.is_dir() {
-        return Err(format!("Vault not found: {}", vault.display()));
-    }
-    let files = scan_files(vault);
-    let old_notes: HashMap<String, Note> = old
-        .as_ref()
-        .map(|i| i.notes.iter().map(|n| (n.id.clone(), n.clone())).collect())
-        .unwrap_or_default();
-    let mut changed = old.is_none() || old_notes.len() != files.len();
-    let mut notes = Vec::with_capacity(files.len());
-    for (id, path, mtime_ms, size) in files {
-        if let Some(o) = old_notes.get(&id) {
-            if o.mtime_ms == mtime_ms && o.size == size {
-                notes.push(o.clone());
-                continue;
-            }
-        }
-        changed = true;
-        let text = std::fs::read(&path)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-        let links = extract_links(&text);
-        notes.push(Note { id, mtime_ms, size, text, links });
-    }
-    if !changed {
-        return Ok((old.unwrap(), false));
-    }
-    let edges = build_edges(&notes);
-    let idx = Index { notes, edges };
-    save_cache(cache, &idx).map_err(|e| format!("cache write failed: {e}"))?;
-    Ok((idx, true))
 }
 
 pub fn tokenize(s: &str) -> Vec<String> {
@@ -263,151 +181,51 @@ pub fn tokenize(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn snippet_for(text: &str, terms: &HashSet<String>) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut best = (0usize, 0usize);
-    for (i, l) in lines.iter().enumerate() {
-        let toks: HashSet<String> = tokenize(l).into_iter().collect();
-        let c = terms.iter().filter(|t| toks.contains(*t)).count();
-        if c > best.1 {
-            best = (i, c);
+/// Split a note into (heading, text) passages at markdown headings; very long
+/// sections are split on blank lines into pieces of about `max_chars`.
+pub fn chunk_note(text: &str, max_chars: usize) -> Vec<(String, String)> {
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut heading = String::new();
+    let mut buf = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
         }
-    }
-    if lines.is_empty() {
-        return String::new();
-    }
-    let from = best.0.saturating_sub(1);
-    let to = (best.0 + 2).min(lines.len());
-    let s = lines[from..to].join("\n");
-    if s.chars().count() > 400 {
-        let cut: String = s.chars().take(400).collect();
-        format!("{cut}...")
-    } else {
-        s
-    }
-}
-
-/// BM25 over note text (title weighted by repeating it). Notes with no links
-/// are searchable. Empty / stopword-only query returns nothing.
-pub fn search(idx: &Index, q: &str, limit: usize) -> Vec<Hit> {
-    let qt: Vec<String> = {
-        let mut seen = HashSet::new();
-        tokenize(q).into_iter().filter(|t| seen.insert(t.clone())).collect()
-    };
-    if qt.is_empty() || idx.notes.is_empty() {
-        return vec![];
-    }
-    let docs: Vec<Vec<String>> = idx
-        .notes
-        .iter()
-        .map(|n| {
-            let title = n.id.rsplit('/').next().unwrap_or(&n.id).trim_end_matches(".md");
-            let mut t = tokenize(&format!("{title} {title} {title} {}", n.text));
-            t.extend(tokenize(&n.id));
-            t
-        })
-        .collect();
-    let n_docs = docs.len() as f64;
-    let avg_len = docs.iter().map(|d| d.len()).sum::<usize>() as f64 / n_docs;
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for t in &qt {
-        let c = docs.iter().filter(|d| d.iter().any(|w| w == t)).count();
-        df.insert(t.as_str(), c);
-    }
-    let (k1, b) = (1.5f64, 0.75f64);
-    let mut scored: Vec<(usize, f64)> = Vec::new();
-    for (i, d) in docs.iter().enumerate() {
-        let mut score = 0.0;
-        for t in &qt {
-            let tf = d.iter().filter(|w| *w == t).count() as f64;
-            if tf == 0.0 {
-                continue;
+        let t = line.trim_start();
+        let is_h = !in_fence && t.starts_with('#') && t.trim_start_matches('#').starts_with(' ');
+        if is_h {
+            if !buf.trim().is_empty() {
+                sections.push((heading.clone(), buf.trim().to_string()));
             }
-            let n = df[t.as_str()] as f64;
-            let idf = ((n_docs - n + 0.5) / (n + 0.5) + 1.0).ln();
-            score += idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * d.len() as f64 / avg_len));
-        }
-        if score > 0.0 {
-            scored.push((i, score));
+            heading = t.trim_start_matches('#').trim().to_string();
+            buf.clear();
+        } else {
+            buf.push_str(line);
+            buf.push('\n');
         }
     }
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(idx.notes[a.0].id.cmp(&idx.notes[b.0].id)));
-    scored.truncate(limit);
-    let terms: HashSet<String> = qt.into_iter().collect();
-    scored
-        .into_iter()
-        .map(|(i, score)| {
-            let n = &idx.notes[i];
-            let mut links_to: Vec<String> = idx.edges.iter().filter(|e| e.from == n.id).map(|e| e.to.clone()).collect();
-            let mut linked_from: Vec<String> = idx.edges.iter().filter(|e| e.to == n.id).map(|e| e.from.clone()).collect();
-            links_to.sort();
-            linked_from.sort();
-            Hit { id: n.id.clone(), score, snippet: snippet_for(&n.text, &terms), links_to, linked_from }
-        })
-        .collect()
-}
-
-pub fn format_hits(hits: &[Hit]) -> String {
-    let mut out = String::new();
-    for (i, h) in hits.iter().enumerate() {
-        out.push_str(&format!("{}. [{}] (score {:.2})\n{}\n", i + 1, h.id, h.score, h.snippet));
-        if !h.links_to.is_empty() {
-            out.push_str(&format!("   links to: {}\n", h.links_to.join(", ")));
-        }
-        if !h.linked_from.is_empty() {
-            out.push_str(&format!("   linked from: {}\n", h.linked_from.join(", ")));
-        }
-        out.push('\n');
+    if !buf.trim().is_empty() {
+        sections.push((heading.clone(), buf.trim().to_string()));
     }
-    out.push_str(&format!(
-        "Sources used: {}",
-        hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(", ")
-    ));
+    let mut out = Vec::new();
+    for (h, body) in sections {
+        if body.chars().count() <= max_chars {
+            out.push((h, body));
+            continue;
+        }
+        let mut cur = String::new();
+        for para in body.split("\n\n") {
+            if !cur.is_empty() && cur.chars().count() + para.chars().count() > max_chars {
+                out.push((h.clone(), cur.trim().to_string()));
+                cur.clear();
+            }
+            cur.push_str(para);
+            cur.push_str("\n\n");
+        }
+        if !cur.trim().is_empty() {
+            out.push((h.clone(), cur.trim().to_string()));
+        }
+    }
     out
-}
-
-/// Notes with no edges in or out.
-pub fn orphans(idx: &Index) -> Vec<String> {
-    let mut deg: HashSet<&str> = HashSet::new();
-    for e in &idx.edges {
-        deg.insert(e.from.as_str());
-        if e.resolved {
-            deg.insert(e.to.as_str());
-        }
-    }
-    idx.notes.iter().filter(|n| !deg.contains(n.id.as_str())).map(|n| n.id.clone()).collect()
-}
-
-/// Link names that point to no note (media and template-looking names skipped).
-pub fn gaps(idx: &Index) -> Vec<String> {
-    let mut missing: HashSet<String> = HashSet::new();
-    for e in idx.edges.iter().filter(|e| !e.resolved) {
-        let lower = e.to.to_lowercase();
-        let skip_ext = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".mp3", ".ogg", ".mp4", ".base", ".canvas"];
-        if skip_ext.iter().any(|x| lower.ends_with(x)) {
-            continue;
-        }
-        if e.to.contains(['$', '{', '}', '=', '"']) {
-            continue;
-        }
-        missing.insert(e.to.clone());
-    }
-    let mut v: Vec<String> = missing.into_iter().collect();
-    v.sort();
-    v
-}
-
-/// Notes untouched for more than `days`.
-pub fn stale(idx: &Index, now_ms: u128, days: u128) -> Vec<(String, u128)> {
-    let mut v = Vec::new();
-    for n in &idx.notes {
-        if n.mtime_ms == 0 || now_ms < n.mtime_ms {
-            continue;
-        }
-        let age = (now_ms - n.mtime_ms) / 86_400_000;
-        if age > days {
-            v.push((n.id.clone(), age));
-        }
-    }
-    v
 }

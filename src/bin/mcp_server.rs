@@ -1,4 +1,5 @@
-use graph_rag::{cache_file_for, format_hits, gaps, orphans, refresh_from, search, stale, vault_from_env, Index};
+use graph_rag::store::{format_passages, open_for, Store};
+use graph_rag::{cache_file_for, vault_from_env};
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router, transport::stdio, ServiceExt};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ struct QueryParams {
 
 #[derive(Default)]
 struct State {
-    idx: Option<Index>,
+    store: Option<Store>,
     checked: Option<Instant>,
 }
 
@@ -25,36 +26,29 @@ struct GraphRagServer {
 }
 
 impl GraphRagServer {
-    /// Fresh index. Re-stats the vault at most every 2 seconds; unchanged files
-    /// are never re-read, so a call is a cheap stat walk.
-    fn index(&self, force: bool) -> Result<Index, String> {
+    /// Run `f` on an up-to-date store. Re-stats the vault at most every 2 seconds;
+    /// unchanged notes are never re-read, so a call is a cheap stat walk plus an FTS query.
+    fn with_store<T>(&self, force: bool, f: impl FnOnce(&Store) -> Result<T, String>) -> Result<T, String> {
         let vault = vault_from_env()?;
-        let cache = cache_file_for(&vault);
         let mut st = self.state.lock().map_err(|_| "state lock poisoned".to_string())?;
-        let recent = st.checked.map(|t| t.elapsed().as_secs_f32() < 2.0).unwrap_or(false);
-        if !force && recent {
-            if let Some(i) = &st.idx {
-                return Ok(i.clone());
-            }
+        if st.store.is_none() {
+            st.store = Some(open_for(&vault, &cache_file_for(&vault))?);
+            st.checked = None;
         }
-        let old = st.idx.take().or_else(|| graph_rag::load_cache(&cache));
-        let (idx, _) = refresh_from(&vault, &cache, old)?;
-        st.idx = Some(idx.clone());
-        st.checked = Some(Instant::now());
-        Ok(idx)
+        let recent = st.checked.map(|t| t.elapsed().as_secs_f32() < 2.0).unwrap_or(false);
+        if force || !recent {
+            st.store.as_mut().unwrap().sync(&vault)?;
+            st.checked = Some(Instant::now());
+        }
+        f(st.store.as_ref().unwrap())
     }
 
     fn run_search(&self, p: QueryParams) -> String {
-        let idx = match self.index(false) {
-            Ok(i) => i,
-            Err(e) => return format!("Error: {e}"),
-        };
         let limit = p.limit.unwrap_or(5).clamp(1, 20);
-        let hits = search(&idx, &p.q, limit);
-        if hits.is_empty() {
-            "No matching notes in the allowlisted vault folders.".to_string()
-        } else {
-            format_hits(&hits)
+        match self.with_store(false, |s| s.search(&p.q, limit)) {
+            Err(e) => format!("Error: {e}"),
+            Ok(ps) if ps.is_empty() => "No matching notes in the allowlisted vault folders.".to_string(),
+            Ok(ps) => format_passages(&ps),
         }
     }
 }
@@ -73,49 +67,45 @@ impl GraphRagServer {
 
     #[tool(description = "Force a rescan of the vault now (also happens automatically when notes change)")]
     async fn rebuild(&self) -> String {
-        match self.index(true) {
-            Ok(i) => format!("Index ready: {} notes, {} links", i.notes.len(), i.edges.len()),
+        match self.with_store(true, |s| Ok((s.note_count(), s.edge_counts().0))) {
+            Ok((n, e)) => format!("Index ready: {n} notes, {e} links"),
             Err(e) => format!("Rebuild failed: {e}"),
         }
     }
 
     #[tool(description = "Stale detector - orphan notes (no links) and notes not edited for 90+ days")]
     async fn stale(&self) -> String {
-        let idx = match self.index(false) {
-            Ok(i) => i,
-            Err(e) => return format!("Error: {e}"),
-        };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let orphan = orphans(&idx);
-        let old: Vec<String> = stale(&idx, now, 90).into_iter().map(|(id, d)| format!("{id} ({d}d old)")).collect();
-        if orphan.is_empty() && old.is_empty() {
-            return "Stale check done: no orphan or 90d+ old notes".to_string();
+        match self.with_store(false, |s| Ok((s.orphans(), s.stale(now, 90)))) {
+            Err(e) => format!("Error: {e}"),
+            Ok((orphan, old)) => {
+                if orphan.is_empty() && old.is_empty() {
+                    return "Stale check done: no orphan or 90d+ old notes".to_string();
+                }
+                let old: Vec<String> = old.into_iter().map(|(id, d)| format!("{id} ({d}d old)")).collect();
+                format!(
+                    "Orphan (no links): {}\nStale (90d+ old): {}",
+                    if orphan.is_empty() { "(none)".into() } else { orphan.join(", ") },
+                    if old.is_empty() { "(none)".into() } else { old.join(", ") }
+                )
+            }
         }
-        format!(
-            "Orphan (no links): {}\nStale (90d+ old): {}",
-            if orphan.is_empty() { "(none)".into() } else { orphan.join(", ") },
-            if old.is_empty() { "(none)".into() } else { old.join(", ") }
-        )
     }
 
     #[tool(description = "Gap finder - links that point to notes that do not exist")]
     async fn gaps(&self) -> String {
-        let idx = match self.index(false) {
-            Ok(i) => i,
-            Err(e) => return format!("Error: {e}"),
-        };
-        let g = gaps(&idx);
-        if g.is_empty() { "Gap check done: no missing notes".to_string() } else { format!("Missing notes (link exists, note does not): {}", g.join(", ")) }
+        match self.with_store(false, |s| Ok(s.gaps())) {
+            Err(e) => format!("Error: {e}"),
+            Ok(g) if g.is_empty() => "Gap check done: no missing notes".to_string(),
+            Ok(g) => format!("Missing notes (link exists, note does not): {}", g.join(", ")),
+        }
     }
 
     #[tool(description = "List indexed source notes (only allowlisted folders)")]
     async fn sources(&self) -> String {
-        match self.index(false) {
-            Ok(i) => {
-                let ids: Vec<&str> = i.notes.iter().map(|n| n.id.as_str()).collect();
-                format!("{} notes indexed\n{}", ids.len(), ids.join("\n"))
-            }
+        match self.with_store(false, |s| Ok(s.note_ids())) {
             Err(e) => format!("Error: {e}"),
+            Ok(ids) => format!("{} notes indexed\n{}", ids.len(), ids.join("\n")),
         }
     }
 }
@@ -124,7 +114,7 @@ impl GraphRagServer {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Warm the index at startup if the vault is configured; errors surface per call.
     let server = GraphRagServer::default();
-    let _ = server.index(true);
+    let _ = server.with_store(true, |_| Ok(()));
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())

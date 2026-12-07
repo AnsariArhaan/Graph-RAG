@@ -1,4 +1,8 @@
+param(
+  [string]$Vault = (Join-Path $env:USERPROFILE 'My Drive\AI memory')
+)
 $ErrorActionPreference = 'Stop'
+if (-not (Test-Path $Vault)) { throw "Vault not found: $Vault . Run: .\install.ps1 -Vault 'D:\path\to\vault'" }
 $ProjectDir = $PSScriptRoot
 $InstallDir = Join-Path $env:USERPROFILE '.graphrag'
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -17,18 +21,22 @@ $Lines = @()
 if (Test-Path $Cfg) { $Lines = Get-Content $Cfg }
 $New = @(); $Skip = $false
 foreach ($l in $Lines) {
-  if ($l -match '^\s*\[mcp_servers\.graphrag\]') { $Skip = $true; continue }
+  # drop our old [mcp_servers.graphrag] table and its sub-tables (e.g. .env)
+  if ($l -match '^\s*\[mcp_servers\.graphrag(\.[^\]]*)?\]') { $Skip = $true; continue }
   if ($Skip -and $l -match '^\s*\[') { $Skip = $false }
   if (-not $Skip) { $New += $l }
 }
 $New += ''
 $New += '[mcp_servers.graphrag]'
 $ExePath = (Join-Path $InstallDir 'mcp_server.exe').Replace('\','/')
-$CwdPath = $ProjectDir.Replace('\','/')
 $New += "command = `"$ExePath`""
 $New += 'args = []'
-$New += "cwd = `"$CwdPath`""
+$New += ''
+$New += '[mcp_servers.graphrag.env]'
+$VaultPath = (Resolve-Path $Vault).Path.Replace('\','/')
+$New += "GRAPHRAG_VAULT = `"$VaultPath`""
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllLines($Cfg, $New, $Utf8)
 Write-Host 'Codex config updated:' $Cfg
-Write-Host 'ab chala: codex mcp list'
+Write-Host 'Vault:' $VaultPath
+Write-Host 'Check: codex mcp list'
